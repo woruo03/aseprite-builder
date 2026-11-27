@@ -61,7 +61,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          api() { curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/$1"; }
+          api() { curl -fsSL --retry 3 --retry-delay 2 -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/$1"; }
 
           if [ -n "${INPUT_ASEPRITE_TAG}" ]; then
             release_json="$(api "aseprite/aseprite/releases/tags/${INPUT_ASEPRITE_TAG}")"
@@ -96,13 +96,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work/src work/skia
-          curl -fsSL "${SOURCE_URL}" -o work/source.zip
-          curl -fsSL "${SKIA_URL}" -o work/skia.zip
+          curl -fsSL --retry 3 --retry-delay 2 "${SOURCE_URL}" -o work/source.zip
+          curl -fsSL --retry 3 --retry-delay 2 "${SKIA_URL}" -o work/skia.zip
           unzip -q work/source.zip -d work/src
           unzip -q work/skia.zip -d work/skia
           rm -f work/source.zip work/skia.zip
 
-          cmakelists="$(find work/src -maxdepth 2 -name CMakeLists.txt -printf '%d %p\n' | sort -n | head -n1 | cut -d' ' -f2-)"
+          cmakelists="$(find work/src -maxdepth 2 -name CMakeLists.txt -printf '%d %p\n' | sort -n | awk 'NR == 1 { sub(/^[0-9]+ /, ""); print }')"
           [ -n "${cmakelists}" ] || { echo "::error::Aseprite CMakeLists.txt not found"; exit 1; }
           skia_lib="$(find work/skia -path '*/out/Release-x64/libskia.a' -print -quit)"
           [ -n "${skia_lib}" ] || { echo "::error::libskia.a not found"; exit 1; }
@@ -155,7 +155,7 @@ jobs:
           cmake -S "${SOURCE_DIR}" -B work/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++ \
-            -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++ \
+            -DCMAKE_EXE_LINKER_FLAGS:STRING="-stdlib=libstdc++ -Wl,--as-needed" \
             -DLAF_BACKEND=skia \
             -DSKIA_DIR="${SKIA_DIR}" \
             -DSKIA_LIBRARY_DIR="${SKIA_DIR}/out/Release-x64" \
@@ -172,6 +172,7 @@ jobs:
           install -m0755 work/build/bin/aseprite "${dest}/aseprite"
           strip --strip-unneeded "${dest}/aseprite"
           cp -a work/build/bin/data "${dest}/data"
+          chmod -R a+rX,go-w "${dest}/data"
           [ -f "${dest}/data/icons/ase256.png" ] || { echo "::error::data/icons/ase256.png not found"; exit 1; }
           [ -s "${dest}/data/strings/zh_Hans.ini" ] || { echo "::error::data/strings/zh_Hans.ini not found"; exit 1; }
 
@@ -195,7 +196,7 @@ jobs:
           StartupWMClass=aseprite
           EOF
 
-          XZ_OPT=-T0 tar -C work/release -cJf "work/output/${BUNDLE}.tar.xz" "${BUNDLE}"
+          XZ_OPT=-T0 tar --owner=0 --group=0 -C work/release -cJf "work/output/${BUNDLE}.tar.xz" "${BUNDLE}"
           ls -lh work/output
 
       - name: Upload tarball artifact
@@ -272,10 +273,13 @@ jobs:
           deb="work/output/aseprite_${VERSION}-${PKG_RELEASE}_amd64.deb"
           dpkg-deb --build --root-owner-group -Zxz -z9 "${root}" "${deb}"
           dpkg-deb -I "${deb}"
-          dpkg-deb -c "${deb}" | grep -qF './usr/lib/aseprite/data/strings/zh_Hans.ini' || {
-            echo "::error::Missing zh_Hans.ini in ${deb}"
-            exit 1
-          }
+          deb_listing="$(dpkg-deb -c "${deb}")"
+          deb_paths="$(awk '{print $NF}' <<<"${deb_listing}")"
+          for p in ./usr/bin/aseprite ./usr/lib/aseprite/aseprite ./usr/lib/aseprite/data/strings/zh_Hans.ini \
+                   ./usr/share/applications/aseprite.desktop ./usr/share/pixmaps/aseprite.png \
+                   ./usr/share/doc/aseprite/copyright; do
+            grep -qxF "${p}" <<<"${deb_paths}" || { echo "::error::Missing path in deb: ${p}"; exit 1; }
+          done
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
@@ -340,7 +344,7 @@ jobs:
 
           useradd -m builder
           chown -R builder "${PWD}"
-          runuser -u builder -- makepkg --noconfirm --nodeps
+          runuser -u builder -- env PKGEXT='.pkg.tar.zst' makepkg --noconfirm --nodeps
 
           pkg="aseprite-bin-${VERSION}-${PKG_RELEASE}-x86_64.pkg.tar.zst"
           pacman -Qip "${pkg}"
@@ -349,7 +353,7 @@ jobs:
                    /usr/lib/aseprite/data/strings/zh_Hans.ini \
                    /usr/share/applications/aseprite.desktop /usr/share/pixmaps/aseprite.png \
                    /usr/share/licenses/aseprite-bin/LICENSE; do
-            grep -qF " ${p}" <<<"${listing}" || { echo "::error::Missing path in package: ${p}"; exit 1; }
+            grep -qxF "aseprite-bin ${p}" <<<"${listing}" || { echo "::error::Missing path in package: ${p}"; exit 1; }
           done
           mkdir -p ../output
           mv "${pkg}" ../output/
@@ -419,14 +423,13 @@ jobs:
           chmod 0755 %{buildroot}%{_bindir}/aseprite
           install -Dm0644 aseprite.desktop %{buildroot}%{_datadir}/applications/aseprite.desktop
           install -Dm0644 data/icons/ase256.png %{buildroot}%{_datadir}/pixmaps/aseprite.png
-          install -Dm0644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 
           %files
           %{_bindir}/aseprite
           %{_libdir}/aseprite
           %{_datadir}/applications/aseprite.desktop
           %{_datadir}/pixmaps/aseprite.png
-          %{_datadir}/licenses/%{name}/LICENSE
+          %license LICENSE
           EOF
 
           rpmbuild -bb \
@@ -438,11 +441,15 @@ jobs:
 
           rpm="${top}/RPMS/x86_64/aseprite-${VERSION}-${PKG_RELEASE}.x86_64.rpm"
           rpm -qip "${rpm}"
-          rpm -qlp "${rpm}"
-          rpm -qlp "${rpm}" | grep -qF '/aseprite/data/strings/zh_Hans.ini' || {
-            echo "::error::Missing zh_Hans.ini in ${rpm}"
-            exit 1
-          }
+          rpm_listing="$(rpm -qlp "${rpm}")"
+          printf '%s\n' "${rpm_listing}"
+          libdir="$(rpm --eval '%{_libdir}')"
+          licensedir="$(rpm --eval '%{_defaultlicensedir}')"
+          for p in /usr/bin/aseprite "${libdir}/aseprite/aseprite" "${libdir}/aseprite/data/strings/zh_Hans.ini" \
+                   /usr/share/applications/aseprite.desktop /usr/share/pixmaps/aseprite.png \
+                   "${licensedir}/aseprite/LICENSE"; do
+            grep -qxF "${p}" <<<"${rpm_listing}" || { echo "::error::Missing path in RPM: ${p}"; exit 1; }
+          done
           mv "${rpm}" work/output/
 
       - name: Upload RPM artifact
@@ -456,7 +463,7 @@ jobs:
 
   publish-draft-release:
     needs: [build-aseprite, package-deb, package-arch, package-rpm]
-    if: ${{ !cancelled() && !failure() }}
+    if: ${{ always() && needs.build-aseprite.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
