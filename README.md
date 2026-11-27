@@ -91,6 +91,7 @@ aseprite
 - deb包依赖通过`dpkg-shlibdeps`动态解析
 - rpm在`fedora:latest`容器中构建，Arch包在`archlinux:base-devel`容器中构建
 - 桌面快捷方式和菜单集成（Desktop Entry + 图标）
+- tar.xz 内附 `aseprite.desktop` 桌面文件
 - 草稿发布防止意外公开
 
 ## GitHub Actions工作流
@@ -105,21 +106,22 @@ aseprite
 | 参数              | 说明                                              | 默认值 |
 | ----------------- | ------------------------------------------------- | ------ |
 | `aseprite_tag`    | Aseprite版本（如v1.3.2，留空使用上游最新release） | 空     |
-| `package_tarball` | 是否构建tar.xz                                    | true   |
+| `package_tarball` | 是否将tar.xz加入Release草稿                       | true   |
 | `package_deb`     | 是否构建deb包                                     | true   |
 | `package_arch`    | 是否构建Arch包                                    | true   |
 | `package_rpm`     | 是否构建RPM包                                     | true   |
 
 ### 构建流程
 
-工作流由6个并行/串行的job组成：
+工作流由5个并行/串行的job组成：
 
-1. **build-aseprite**：解析上游Aseprite与Skia(`m124`)版本元数据，下载源码和预编译Skia库，使用CMake + Ninja + Clang(libstdc++)完成编译，再 strip + 复制 `data/`目录生成发布目录
-2. **package-tarball**：将发布目录打包为`aseprite-<tag>-linux-x64.tar.xz`
-3. **package-deb**：使用`dpkg-shlibdeps`解析运行时依赖并通过`dpkg-deb`生成`.deb`
-4. **package-arch**（在`archlinux:base-devel`容器中）：生成`PKGBUILD`并执行`makepkg`产出`.pkg.tar.zst`
-5. **package-rpm**（在`fedora:latest`容器中）：生成`.spec`并执行`rpmbuild`产出`.rpm`
-6. **publish-draft-release**：汇总所有构建产物，创建GitHub Releases草稿（不公开、非latest）
+1. **build-aseprite**：解析上游Aseprite与Skia(`m124`)版本元数据，下载源码和预编译Skia库，使用Clang(libstdc++) + CMake + Ninja完成编译，strip后复制`data/`、`LICENSE`和`aseprite.desktop`生成发布目录，并打包为`aseprite-<tag>-linux-x64.tar.xz`（同时作为后续打包任务的输入）
+2. **package-deb**：基于tar.xz使用`dpkg-shlibdeps`解析运行时依赖并通过`dpkg-deb`生成`.deb`
+3. **package-arch**（在`archlinux:base-devel`容器中）：基于tar.xz生成`PKGBUILD`并执行`makepkg`产出`.pkg.tar.zst`
+4. **package-rpm**（在`fedora:latest`容器中）：基于tar.xz生成`.spec`并执行`rpmbuild`产出`.rpm`
+5. **publish-draft-release**：汇总所有构建产物，创建GitHub Releases草稿（不公开、非latest）；当`package_tarball=false`时不上传tar.xz
+
+> **提示**：Actions 中间产物（Artifacts）仅保留 **1 天**（`retention-days: 1`），请从 Releases 草稿下载构建产物。
 
 ### 发布命名
 
@@ -240,5 +242,5 @@ on:
 
 ---
 
-_最后更新: 2026-06-13_
+_最后更新: 2026-11-27_
 _请严格遵守使用限制，尊重软件版权和许可条款_

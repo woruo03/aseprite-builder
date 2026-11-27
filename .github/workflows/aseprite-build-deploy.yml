@@ -33,199 +33,145 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  SKIA_RELEASE: m124 # aseprite/skia release tag (prefix)
+  PKG_RELEASE: "1" # deb revision / Arch pkgrel / RPM release
 
 jobs:
   build-aseprite:
     runs-on: ubuntu-latest
     outputs:
       aseprite_tag: ${{ steps.metadata.outputs.aseprite_tag }}
-      release_tag: ${{ steps.metadata.outputs.release_tag }}
-      release_name: ${{ steps.metadata.outputs.release_name }}
-      archive_name: ${{ steps.metadata.outputs.archive_name }}
-      deb_package_name: ${{ steps.metadata.outputs.deb_package_name }}
-      pkgver: ${{ steps.metadata.outputs.pkgver }}
-      deb_version: ${{ steps.metadata.outputs.deb_version }}
-      deb_revision: ${{ steps.metadata.outputs.deb_revision }}
-      rpm_version: ${{ steps.metadata.outputs.rpm_version }}
-      rpm_release: ${{ steps.metadata.outputs.rpm_release }}
-      rpm_package_name: ${{ steps.metadata.outputs.rpm_package_name }}
+      version: ${{ steps.metadata.outputs.version }}
+      bundle: ${{ steps.metadata.outputs.bundle }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ clang cmake ninja-build libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev curl jq unzip tar dpkg-dev
+          sudo apt-get install -y g++ clang cmake ninja-build libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev
 
       - name: Resolve upstream metadata
         id: metadata
         env:
-          INPUT_ASEPRITE_TAG: ${{ github.event.inputs.aseprite_tag }}
-          INPUT_SKIA_RELEASE_TAG: m124
-          INPUT_DEB_REVISION: "1"
-          INPUT_RPM_RELEASE: "1"
-          INPUT_RELEASE_TAG: ""
-          INPUT_RELEASE_NAME: ""
+          INPUT_ASEPRITE_TAG: ${{ inputs.aseprite_tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          api() { curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/$1"; }
 
-          api_call() { curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$@"; }
-          clean_version() { printf '%s' "${1#v}" | tr -c "${2}" '.' | sed 's/^\.//;s/\.$//' ; }
+          if [ -n "${INPUT_ASEPRITE_TAG}" ]; then
+            release_json="$(api "aseprite/aseprite/releases/tags/${INPUT_ASEPRITE_TAG}")"
+          else
+            release_json="$(api aseprite/aseprite/releases/latest)"
+          fi
+          tag="$(jq -r '.tag_name // empty' <<<"${release_json}")"
+          source_url="$(jq -r 'first(.assets[] | select(.name | test("^Aseprite-.*-Source\\.zip$")) | .browser_download_url) // empty' <<<"${release_json}")"
+          skia_url="$(api "aseprite/skia/releases?per_page=100" | jq -r --arg sel "${SKIA_RELEASE}" '
+            first(.[] | select((.tag_name // "") == $sel or ((.tag_name // "") | startswith($sel + "-")))
+              | .assets[] | select(.name == "Skia-Linux-Release-x64.zip") | .browser_download_url) // empty')"
+          version="$(sed -E 's/^v//; s/[^A-Za-z0-9.]+/./g; s/^\.+//; s/\.+$//' <<<"${tag}")"
 
-          aseprite_api="https://api.github.com/repos/aseprite/aseprite/releases/$([ -n "${INPUT_ASEPRITE_TAG}" ] && echo "tags/${INPUT_ASEPRITE_TAG}" || echo "latest")"
-          aseprite_json="$(api_call "${aseprite_api}")"
-          aseprite_tag="$(jq -r '.tag_name // empty' <<<"${aseprite_json}")" && [ -n "${aseprite_tag}" ] || { echo "Failed to resolve Aseprite tag from: ${aseprite_api}" >&2; exit 1; }
-          source_zip_url="$(jq -r '[.assets[] | select(.name | test("Aseprite-.*-Source\\.zip"))][0].browser_download_url // empty' <<<"${aseprite_json}")" && [ -n "${source_zip_url}" ] || { echo "Failed to find source zip" >&2; exit 1; }
-
-          skia_json="$(api_call "https://api.github.com/repos/aseprite/skia/releases/tags/${INPUT_SKIA_RELEASE_TAG}" 2>/dev/null)" || {
-            skia_json="$(api_call "https://api.github.com/repos/aseprite/skia/releases?per_page=100")"
-            skia_json="$(jq -c --arg sel "${INPUT_SKIA_RELEASE_TAG}" '[.[] | select((.tag_name // "") == $sel or (.tag_name // "" | startswith($sel + "-")))] | first' <<<"${skia_json}")"
-          }
-          skia_release_tag="$(jq -r '.tag_name // empty' <<<"${skia_json}")" && [ -n "${skia_release_tag}" ] || { echo "Failed to resolve skia tag" >&2; exit 1; }
-          skia_zip_url="$(jq -r '[.assets[] | select(.name == "Skia-Linux-Release-x64.zip")][0].browser_download_url // empty' <<<"${skia_json}")" && [ -n "${skia_zip_url}" ] || { echo "Failed to find skia zip" >&2; exit 1; }
-
-          deb_version="$(clean_version "${aseprite_tag}" 'A-Za-z0-9.+:~')" && [ -n "${deb_version}" ] || { echo "Failed to compute deb version" >&2; exit 1; }
-          pkgver="$(clean_version "${aseprite_tag}" 'A-Za-z0-9._')" && [ -n "${pkgver}" ] || { echo "Failed to compute pkgver" >&2; exit 1; }
-          deb_revision="$(clean_version "${INPUT_DEB_REVISION}" 'A-Za-z0-9+.~')" && [ -n "${deb_revision}" ] || { echo "Invalid deb revision" >&2; exit 1; }
-          rpm_version="$(clean_version "${aseprite_tag}" 'A-Za-z0-9._')" && [ -n "${rpm_version}" ] || { echo "Failed to compute rpm version" >&2; exit 1; }
-          rpm_release="$(clean_version "${INPUT_RPM_RELEASE}" 'A-Za-z0-9._')" && [ -n "${rpm_release}" ] || { echo "Invalid rpm release" >&2; exit 1; }
+          for var in tag source_url skia_url version; do
+            [ -n "${!var}" ] || { echo "::error::Failed to resolve ${var}"; exit 1; }
+          done
+          echo "Aseprite ${tag} (version ${version}): ${source_url}"
+          echo "Skia: ${skia_url}"
 
           {
-            echo "aseprite_tag=${aseprite_tag}"
-            echo "source_zip_url=${source_zip_url}"
-            echo "skia_release_tag=${skia_release_tag}"
-            echo "skia_zip_url=${skia_zip_url}"
-            echo "deb_version=${deb_version}"
-            echo "deb_revision=${deb_revision}"
-            echo "rpm_version=${rpm_version}"
-            echo "rpm_release=${rpm_release}"
-            echo "release_tag=${INPUT_RELEASE_TAG:-aseprite-${aseprite_tag}-linux-x64}"
-            echo "release_name=${INPUT_RELEASE_NAME:-Aseprite ${aseprite_tag} for Linux (x64)}"
-            echo "archive_name=aseprite-${aseprite_tag}-linux-x64.tar.xz"
-            echo "deb_package_name=aseprite_${deb_version}-${deb_revision}_amd64.deb"
-            echo "rpm_package_name=aseprite-${rpm_version}-${rpm_release}.x86_64.rpm"
-            echo "pkgver=${pkgver}"
+            echo "aseprite_tag=${tag}"
+            echo "version=${version}"
+            echo "bundle=aseprite-${tag}-linux-x64"
+            echo "source_url=${source_url}"
+            echo "skia_url=${skia_url}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Download Aseprite source and Skia
-        id: download
         env:
-          SOURCE_ZIP_URL: ${{ steps.metadata.outputs.source_zip_url }}
-          SKIA_ZIP_URL: ${{ steps.metadata.outputs.skia_zip_url }}
+          SOURCE_URL: ${{ steps.metadata.outputs.source_url }}
+          SKIA_URL: ${{ steps.metadata.outputs.skia_url }}
         run: |
           set -euo pipefail
-          mkdir -p work/{src,deps/skia}
+          mkdir -p work/src work/skia
+          curl -fsSL "${SOURCE_URL}" -o work/source.zip
+          curl -fsSL "${SKIA_URL}" -o work/skia.zip
+          unzip -q work/source.zip -d work/src
+          unzip -q work/skia.zip -d work/skia
+          rm -f work/source.zip work/skia.zip
 
-          curl -fL "${SOURCE_ZIP_URL}" -o work/src/source.zip
-          unzip -q work/src/source.zip -d work/src
-          curl -fL "${SKIA_ZIP_URL}" -o work/deps/skia.zip
-          unzip -q work/deps/skia.zip -d work/deps/skia
+          cmakelists="$(find work/src -maxdepth 2 -name CMakeLists.txt -printf '%d %p\n' | sort -n | head -n1 | cut -d' ' -f2-)"
+          [ -n "${cmakelists}" ] || { echo "::error::Aseprite CMakeLists.txt not found"; exit 1; }
+          skia_lib="$(find work/skia -path '*/out/Release-x64/libskia.a' -print -quit)"
+          [ -n "${skia_lib}" ] || { echo "::error::libskia.a not found"; exit 1; }
 
-          find_project_root() {
-            local search_dir="$1"
-            [ -f "${search_dir}/CMakeLists.txt" ] && grep -Eqi '^[[:space:]]*project[[:space:]]*\([[:space:]]*aseprite' "${search_dir}/CMakeLists.txt" && echo "${search_dir}" && return 0
-            while IFS= read -r f; do
-              if grep -Eqi '^[[:space:]]*project[[:space:]]*\([[:space:]]*aseprite' "$f" 2>/dev/null; then
-                dirname "$f"
-                return 0
-              fi
-            done < <(find "${search_dir}" -mindepth 2 -maxdepth 4 -type f -name CMakeLists.txt | head -n 20)
-            return 1
-          }
-
-          source_dir="$(find_project_root "work/src")" || { echo "Failed to locate Aseprite source root" >&2; exit 1; }
-          skia_lib="$(find work/deps/skia -type f -path '*/out/Release-x64/libskia.a' -print -quit)"
-          [ -n "${skia_lib}" ] || { echo "Failed to locate libskia.a" >&2; exit 1; }
-          skia_dir="${skia_lib%/out/Release-x64/libskia.a}"
-
-          echo "source_dir=$(realpath "${source_dir}")" >> "${GITHUB_OUTPUT}"
-          echo "skia_dir=$(realpath "${skia_dir}")" >> "${GITHUB_OUTPUT}"
-          echo "skia_library_dir=$(realpath "${skia_dir}/out/Release-x64")" >> "${GITHUB_OUTPUT}"
-          echo "skia_library=$(realpath "${skia_dir}/out/Release-x64/libskia.a")" >> "${GITHUB_OUTPUT}"
+          echo "SOURCE_DIR=$(realpath "$(dirname "${cmakelists}")")" >> "${GITHUB_ENV}"
+          echo "SKIA_DIR=$(realpath "${skia_lib%/out/Release-x64/libskia.a}")" >> "${GITHUB_ENV}"
 
       - name: Build Aseprite
         env:
-          SOURCE_DIR: ${{ steps.download.outputs.source_dir }}
-          SKIA_DIR: ${{ steps.download.outputs.skia_dir }}
-          SKIA_LIBRARY_DIR: ${{ steps.download.outputs.skia_library_dir }}
-          SKIA_LIBRARY: ${{ steps.download.outputs.skia_library }}
+          CC: clang
+          CXX: clang++
         run: |
           set -euo pipefail
-          export CC=clang
-          export CXX=clang++
-
-          cmake -S "${SOURCE_DIR}" -B "${SOURCE_DIR}/build" -G Ninja \
+          cmake -S "${SOURCE_DIR}" -B work/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++ \
             -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++ \
             -DLAF_BACKEND=skia \
             -DSKIA_DIR="${SKIA_DIR}" \
-            -DSKIA_LIBRARY_DIR="${SKIA_LIBRARY_DIR}" \
-            -DSKIA_LIBRARY="${SKIA_LIBRARY}"
+            -DSKIA_LIBRARY_DIR="${SKIA_DIR}/out/Release-x64" \
+            -DSKIA_LIBRARY="${SKIA_DIR}/out/Release-x64/libskia.a"
+          cmake --build work/build --target aseprite
 
-          ninja -C "${SOURCE_DIR}/build" aseprite
-
-      - name: Prepare release bundle
+      - name: Prepare release bundle and tarball
         env:
-          SOURCE_DIR: ${{ steps.download.outputs.source_dir }}
-          ASEPRITE_TAG: ${{ steps.metadata.outputs.aseprite_tag }}
+          BUNDLE: ${{ steps.metadata.outputs.bundle }}
         run: |
           set -euo pipefail
+          dest="work/release/${BUNDLE}"
+          mkdir -p "${dest}" work/output
+          install -m0755 work/build/bin/aseprite "${dest}/aseprite"
+          strip --strip-unneeded "${dest}/aseprite"
+          cp -a work/build/bin/data "${dest}/data"
+          [ -f "${dest}/data/icons/ase256.png" ] || { echo "::error::data/icons/ase256.png not found"; exit 1; }
 
-          release_dir="work/release/aseprite-${ASEPRITE_TAG}-linux-x64"
-          mkdir -p "${release_dir}"
-          install -m 0755 "${SOURCE_DIR}/build/bin/aseprite" "${release_dir}/aseprite"
-          strip --strip-unneeded "${release_dir}/aseprite" || true
-          cp -a "${SOURCE_DIR}/build/bin/data" "${release_dir}/data"
-
-          license_file=""
-          for f in "${SOURCE_DIR}/LICENSE" "${SOURCE_DIR}/LICENSE.txt" "${SOURCE_DIR}/EULA.txt"; do
-            [ -f "$f" ] && { license_file="$f"; break; }
+          license=""
+          for f in LICENSE LICENSE.txt EULA.txt; do
+            if [ -f "${SOURCE_DIR}/${f}" ]; then license="${SOURCE_DIR}/${f}"; break; fi
           done
-          [ -n "$license_file" ] && cp "$license_file" "${release_dir}/LICENSE"
+          [ -n "${license}" ] || { echo "::error::License file not found in ${SOURCE_DIR}"; exit 1; }
+          install -m0644 "${license}" "${dest}/LICENSE"
 
-      - name: Upload Aseprite build artifacts
+          cat > "${dest}/aseprite.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Aseprite
+          GenericName=Pixel Art Editor
+          Comment=Animated sprite editor and pixel art tool
+          Exec=aseprite %F
+          Icon=aseprite
+          Terminal=false
+          Categories=Graphics;2DGraphics;RasterGraphics;
+          StartupWMClass=aseprite
+          EOF
+
+          XZ_OPT=-T0 tar -C work/release -cJf "work/output/${BUNDLE}.tar.xz" "${BUNDLE}"
+          ls -lh work/output
+
+      - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aseprite-build-${{ steps.metadata.outputs.aseprite_tag }}
-          path: work/release/
+          name: tarball
+          path: work/output/*.tar.xz
           if-no-files-found: error
-
-  package-tarball:
-    needs: build-aseprite
-    if: ${{ github.event_name == 'push' || github.event.inputs.package_tarball == 'true' }}
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download Aseprite build
-        uses: actions/download-artifact@v4
-        with:
-          name: aseprite-build-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/release
-
-      - name: Create tar.xz archive
-        env:
-          ASEPRITE_TAG: ${{ needs.build-aseprite.outputs.aseprite_tag }}
-          ARCHIVE_NAME: ${{ needs.build-aseprite.outputs.archive_name }}
-        run: |
-          set -euo pipefail
-          mkdir -p work/output
-          tar -C work/release -cJf "work/output/${ARCHIVE_NAME}" "aseprite-${ASEPRITE_TAG}-linux-x64"
-
-      - name: Upload tar.xz artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: aseprite-tarball-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/output/${{ needs.build-aseprite.outputs.archive_name }}
-          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   package-deb:
     needs: build-aseprite
-    if: ${{ github.event_name == 'push' || github.event.inputs.package_deb == 'true' }}
+    if: github.event_name != 'workflow_dispatch' || inputs.package_deb
     runs-on: ubuntu-latest
 
     steps:
@@ -234,354 +180,203 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y dpkg-dev libgl1 libx11-6 libxcursor1 libxi6 libxrandr2 libfontconfig1
 
-      - name: Download Aseprite build
+      - name: Download tarball
         uses: actions/download-artifact@v4
         with:
-          name: aseprite-build-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/release
+          name: tarball
+          path: work
 
       - name: Create deb package
         env:
-          ASEPRITE_TAG: ${{ needs.build-aseprite.outputs.aseprite_tag }}
-          DEB_VERSION: ${{ needs.build-aseprite.outputs.deb_version }}
-          DEB_REVISION: ${{ needs.build-aseprite.outputs.deb_revision }}
-          DEB_PACKAGE_NAME: ${{ needs.build-aseprite.outputs.deb_package_name }}
+          BUNDLE: ${{ needs.build-aseprite.outputs.bundle }}
+          VERSION: ${{ needs.build-aseprite.outputs.version }}
         run: |
           set -euo pipefail
+          tar -C work -xJf "work/${BUNDLE}.tar.xz"
+          src="work/${BUNDLE}"
+          root="work/pkgroot"
 
-          find_file() { for f in "$@"; do [ -f "$f" ] && { echo "$f"; return 0; }; done; }
+          install -Dm0755 "${src}/aseprite" "${root}/usr/lib/aseprite/aseprite"
+          cp -a "${src}/data" "${root}/usr/lib/aseprite/data"
+          install -dm0755 "${root}/usr/bin"
+          printf '#!/bin/sh\nexec /usr/lib/aseprite/aseprite "$@"\n' > "${root}/usr/bin/aseprite"
+          chmod 0755 "${root}/usr/bin/aseprite"
+          install -Dm0644 "${src}/aseprite.desktop" "${root}/usr/share/applications/aseprite.desktop"
+          install -Dm0644 "${src}/data/icons/ase256.png" "${root}/usr/share/pixmaps/aseprite.png"
+          install -Dm0644 "${src}/LICENSE" "${root}/usr/share/doc/aseprite/copyright"
 
-          release_dir="work/release/aseprite-${ASEPRITE_TAG}-linux-x64"
-
-          pkg_root="work/pkgroot"
-          rm -rf "${pkg_root}"
-          mkdir -p "${pkg_root}"/{DEBIAN,usr/lib/aseprite,usr/bin,usr/share/{doc/aseprite,applications,pixmaps}}
-
-          install -m 0755 "${release_dir}/aseprite" "${pkg_root}/usr/lib/aseprite/aseprite"
-          strip --strip-unneeded "${pkg_root}/usr/lib/aseprite/aseprite" || true
-          cp -a "${release_dir}/data" "${pkg_root}/usr/lib/aseprite/data"
-
-          printf '#!/bin/sh\nexec /usr/lib/aseprite/aseprite "$@"\n' > "${pkg_root}/usr/bin/aseprite"
-          chmod 0755 "${pkg_root}/usr/bin/aseprite"
-
-          icon="$(find_file "${release_dir}/data/icons/ase256.png" "${release_dir}/data/icons/ase128.png" "${release_dir}/data/icons/ase64.png")"
-          [ -z "$icon" ] && icon="$(find "${release_dir}" -type f \( -iname 'aseprite*.png' -o -iname 'ase*.png' \) 2>/dev/null | head -1)"
-          [ -n "$icon" ] && install -m 0644 "$icon" "${pkg_root}/usr/share/pixmaps/aseprite.png"
-
-          cat > "${pkg_root}/usr/share/applications/aseprite.desktop" <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=Aseprite
-          GenericName=Pixel Art Editor
-          Comment=Animated sprite editor and pixel art tool
-          Exec=/usr/bin/aseprite %F
-          Icon=aseprite
-          Terminal=false
-          Categories=Graphics;2DGraphics;RasterGraphics;
-          StartupWMClass=aseprite
-          EOF
-          chmod 0644 "${pkg_root}/usr/share/applications/aseprite.desktop"
-
-          license_file=""
-          for f in "${release_dir}/LICENSE" "${release_dir}/LICENSE.txt" "${release_dir}/EULA.txt"; do
-            [ -f "$f" ] && { license_file="$f"; break; }
-          done
-          if [ -n "$license_file" ]; then
-            cp "$license_file" "${pkg_root}/usr/share/doc/aseprite/copyright"
+          # dpkg-shlibdeps refuses to run without a debian/control in the current directory
+          mkdir -p work/shlibs/debian
+          printf 'Source: aseprite\n\nPackage: aseprite\nArchitecture: amd64\n' > work/shlibs/debian/control
+          bin="$(realpath "${root}/usr/lib/aseprite/aseprite")"
+          depends="$(cd work/shlibs && dpkg-shlibdeps -O "${bin}" | sed -n 's/^shlibs:Depends=//p')" || depends=""
+          if [ -z "${depends}" ]; then
+            echo "::warning::dpkg-shlibdeps failed, using fallback dependency list"
+            depends="libc6, libstdc++6, libx11-6, libxcursor1, libxi6, libxrandr2, libgl1, libfontconfig1"
           fi
+          echo "Depends: ${depends}"
 
-          bin_path="$(realpath "${pkg_root}/usr/lib/aseprite/aseprite")"
-
-          deb_depends=""
-          if deps_output="$(dpkg-shlibdeps -O "${bin_path}" 2>/dev/null)"; then
-            deb_depends="$(sed -n 's/^shlibs:Depends=//p' <<<"${deps_output}")"
-          else
-            echo "Info: dpkg-shlibdeps failed, using fallback dependency list" >&2
-            deb_depends="libc6, libstdc++6, libx11-6, libxcursor1, libxi6, libxrandr2, libgl1, libfontconfig1"
-          fi
-
-          [ -n "${deb_depends}" ] && echo "Dependencies: ${deb_depends}" || echo "Warning: No dependencies resolved" >&2
-          installed_size="$(du -ks "${pkg_root}/usr" | cut -f1)"
-
-          cat > "${pkg_root}/DEBIAN/control" <<EOF
+          mkdir -p "${root}/DEBIAN"
+          cat > "${root}/DEBIAN/control" <<EOF
           Package: aseprite
-          Version: ${DEB_VERSION}-${DEB_REVISION}
+          Version: ${VERSION}-${PKG_RELEASE}
           Section: graphics
           Priority: optional
           Architecture: amd64
           Maintainer: GitHub Actions <actions@github.com>
-          Depends: ${deb_depends}
-          Installed-Size: ${installed_size}
-          Description: Aseprite built from upstream release for Debian 13
-           Aseprite Linux binary package built in GitHub Actions.
+          Depends: ${depends}
+          Installed-Size: $(du -ks "${root}/usr" | cut -f1)
+          Description: Animated sprite editor and pixel art tool
+           Aseprite binary package built from the upstream release in GitHub Actions.
           EOF
 
           mkdir -p work/output
-          dpkg-deb --build --root-owner-group -Zxz -z9 "${pkg_root}" "work/output/${DEB_PACKAGE_NAME}"
-          dpkg-deb -I "work/output/${DEB_PACKAGE_NAME}"
+          deb="work/output/aseprite_${VERSION}-${PKG_RELEASE}_amd64.deb"
+          dpkg-deb --build --root-owner-group -Zxz -z9 "${root}" "${deb}"
+          dpkg-deb -I "${deb}"
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aseprite-deb-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/output/${{ needs.build-aseprite.outputs.deb_package_name }}
+          name: deb
+          path: work/output/*.deb
           if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   package-arch:
     needs: build-aseprite
-    if: ${{ github.event_name == 'push' || github.event.inputs.package_arch == 'true' }}
+    if: github.event_name != 'workflow_dispatch' || inputs.package_arch
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
 
     steps:
-      - name: Install Arch packaging dependencies
-        run: |
-          set -euo pipefail
-          pacman -Sy --noconfirm --needed archlinux-keyring
-          pacman -Syu --noconfirm --needed base-devel
-          pacman -S --noconfirm --needed \
-            libx11 libxcursor libxi libxrandr \
-            fontconfig mesa libwebp
-
-      - name: Download Aseprite build
+      - name: Download tarball
         uses: actions/download-artifact@v4
         with:
-          name: aseprite-build-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/release
-
-      - name: Create tar.xz archive for Arch packaging
-        env:
-          ASEPRITE_TAG: ${{ needs.build-aseprite.outputs.aseprite_tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p work/arch
-          tar -C work/release -cJf "work/arch/aseprite.tar.xz" "aseprite-${ASEPRITE_TAG}-linux-x64"
+          name: tarball
+          path: work/arch
 
       - name: Build Arch package
-        id: arch
         env:
-          PKGVER: ${{ needs.build-aseprite.outputs.pkgver }}
-          ARCH_PKGREL: "1"
+          BUNDLE: ${{ needs.build-aseprite.outputs.bundle }}
+          VERSION: ${{ needs.build-aseprite.outputs.version }}
         run: |
           set -euo pipefail
-          [ "${ARCH_PKGREL}" ] && echo "arch_pkgrel: ${ARCH_PKGREL}" > /dev/null || { echo "arch_pkgrel must be set" >&2; exit 1; }
-          echo "${ARCH_PKGREL}" | grep -q '^[0-9]\+$' || { echo "arch_pkgrel must contain only digits" >&2; exit 1; }
-
-          tar_sha256="$(sha256sum "work/arch/aseprite.tar.xz" | awk '{print $1}')"
-
-          sed 's/^[[:space:]]*//' > "work/arch/PKGBUILD" <<'EOFPKG'
-          find_file() { for f in "$@"; do [ -f "$f" ] && { echo "$f"; return 0; }; done; }
-          
+          cd work/arch
+          {
+            echo "pkgver=${VERSION}"
+            echo "pkgrel=${PKG_RELEASE}"
+            echo "_bundle=${BUNDLE}"
+            cat <<'EOF'
           pkgname=aseprite-bin
-          pkgver=PKGVER_PLACEHOLDER
-          pkgrel=PKGREL_PLACEHOLDER
-          pkgdesc='Aseprite binary package built from upstream release'
+          pkgdesc='Animated sprite editor and pixel art tool (built from upstream release)'
           arch=('x86_64')
           url='https://www.aseprite.org/'
           license=('custom')
           provides=('aseprite')
           conflicts=('aseprite')
           depends=('glibc' 'gcc-libs' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'fontconfig' 'mesa' 'libwebp')
-          source=('aseprite.tar.xz')
-          sha256sums=('SHA256_PLACEHOLDER')
-          
+          options=('!strip' '!debug')
+          source=("${_bundle}.tar.xz")
+          sha256sums=('SKIP')
+
           package() {
-            local src_root="$(find "${srcdir}" -mindepth 1 -maxdepth 1 -type d | head -1)" && [ -n "$src_root" ] || { echo "Failed to locate extracted directory" >&2; exit 1; }
-            install -Dm755 "${src_root}/aseprite" "${pkgdir}/usr/lib/aseprite/aseprite"
-            cp -a "${src_root}/data" "${pkgdir}/usr/lib/aseprite/data"
-          
+            cd "${srcdir}/${_bundle}"
+            install -Dm755 aseprite "${pkgdir}/usr/lib/aseprite/aseprite"
+            cp -a data "${pkgdir}/usr/lib/aseprite/data"
             install -dm755 "${pkgdir}/usr/bin"
             printf '#!/bin/sh\nexec /usr/lib/aseprite/aseprite "$@"\n' > "${pkgdir}/usr/bin/aseprite"
-            chmod 0755 "${pkgdir}/usr/bin/aseprite"
-          
-            local icon="$(find_file "${src_root}/data/icons/ase256.png" "${src_root}/data/icons/ase128.png" "${src_root}/data/icons/ase64.png")"
-            [ -z "$icon" ] && icon="$(find "${src_root}" -type f \( -iname 'aseprite*.png' -o -iname 'ase*.png' \) 2>/dev/null | head -1)"
-            [ -n "$icon" ] && install -Dm644 "$icon" "${pkgdir}/usr/share/pixmaps/aseprite.png"
-          
-            install -dm755 "${pkgdir}/usr/share/applications"
-            cat > "${pkgdir}/usr/share/applications/aseprite.desktop" <<'EOFDESKTOP'
-          [Desktop Entry]
-          Type=Application
-          Name=Aseprite
-          GenericName=Pixel Art Editor
-          Comment=Animated sprite editor and pixel art tool
-          Exec=/usr/bin/aseprite %F
-          Icon=aseprite
-          Terminal=false
-          Categories=Graphics;2DGraphics;RasterGraphics;
-          StartupWMClass=aseprite
-          EOFDESKTOP
-            chmod 0644 "${pkgdir}/usr/share/applications/aseprite.desktop"
-          
-            local license="$(find_file "${src_root}/LICENSE" "${src_root}/LICENSE.txt" "${src_root}/EULA.txt")"
-            if [ -n "$license" ]; then
-              install -Dm644 "$license" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-            else
-              echo "Warning: License file not found, creating empty license file" >&2
-              mkdir -p "${pkgdir}/usr/share/licenses/${pkgname}"
-              touch "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-            fi
+            chmod 755 "${pkgdir}/usr/bin/aseprite"
+            install -Dm644 aseprite.desktop "${pkgdir}/usr/share/applications/aseprite.desktop"
+            install -Dm644 data/icons/ase256.png "${pkgdir}/usr/share/pixmaps/aseprite.png"
+            install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
           }
-          EOFPKG
+          EOF
+          } > PKGBUILD
 
-          sed -i "s|PKGVER_PLACEHOLDER|${PKGVER}|g; s|PKGREL_PLACEHOLDER|${ARCH_PKGREL}|g; s|SHA256_PLACEHOLDER|${tar_sha256}|g" "work/arch/PKGBUILD"
+          useradd -m builder
+          chown -R builder "${PWD}"
+          runuser -u builder -- makepkg --noconfirm --nodeps
 
-          id builder >/dev/null 2>&1 || useradd -m builder
-          chown -R builder:builder "${GITHUB_WORKSPACE}"
-          runuser -u builder -- bash -lc "cd '${GITHUB_WORKSPACE}/work/arch' && makepkg -f --noconfirm --nodeps"
-
-          arch_pkg="$(find "work/arch" -maxdepth 1 -name 'aseprite-bin-[0-9]*.pkg.tar.zst' -print -quit)"
-          [ -n "${arch_pkg}" ] || { echo "Failed to locate generated package" >&2; exit 1; }
-          mkdir -p work/output
-          cp "${arch_pkg}" "work/output/"
-          echo "arch_pkg_name=$(basename "${arch_pkg}")" >> "${GITHUB_OUTPUT}"
-
-      - name: Verify Arch package metadata
-        env:
-          ARCH_PKG_NAME: ${{ steps.arch.outputs.arch_pkg_name }}
-        run: |
-          set -euo pipefail
-          pkg_path="work/output/${ARCH_PKG_NAME}"
-          [ -f "${pkg_path}" ] || { echo "Package file not found: ${pkg_path}" >&2; exit 1; }
-          listing="$(pacman -Qlp "${pkg_path}")" || { echo "Failed to list package contents" >&2; exit 1; }
-
-          for path in /usr/bin/aseprite /usr/lib/aseprite/aseprite "/usr/lib/aseprite/data/" /usr/share/applications/aseprite.desktop /usr/share/licenses/aseprite-bin/LICENSE; do
-            echo "${listing}" | grep -qF " ${path}" || { echo "Missing path: ${path}" >&2; exit 1; }
+          pkg="aseprite-bin-${VERSION}-${PKG_RELEASE}-x86_64.pkg.tar.zst"
+          pacman -Qip "${pkg}"
+          listing="$(pacman -Qlp "${pkg}")"
+          for p in /usr/bin/aseprite /usr/lib/aseprite/aseprite /usr/lib/aseprite/data/ \
+                   /usr/share/applications/aseprite.desktop /usr/share/pixmaps/aseprite.png \
+                   /usr/share/licenses/aseprite-bin/LICENSE; do
+            grep -qF " ${p}" <<<"${listing}" || { echo "::error::Missing path in package: ${p}"; exit 1; }
           done
-
-          pacman -Qp "${pkg_path}"
+          mkdir -p ../output
+          mv "${pkg}" ../output/
 
       - name: Upload Arch package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aseprite-arch-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/output/${{ steps.arch.outputs.arch_pkg_name }}
+          name: arch
+          path: work/output/*.pkg.tar.zst
           if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   package-rpm:
     needs: build-aseprite
-    if: ${{ github.event_name == 'push' || github.event.inputs.package_rpm == 'true' }}
+    if: github.event_name != 'workflow_dispatch' || inputs.package_rpm
     runs-on: ubuntu-latest
     container:
       image: fedora:latest
 
     steps:
       - name: Install RPM packaging dependencies
-        run: |
-          set -euo pipefail
-          dnf install -y rpm-build binutils tar xz findutils
+        run: dnf install -y rpm-build tar xz
 
-      - name: Download Aseprite build
+      - name: Download tarball
         uses: actions/download-artifact@v4
         with:
-          name: aseprite-build-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/release
+          name: tarball
+          path: work/rpmbuild/SOURCES
 
       - name: Create RPM package
         env:
-          ASEPRITE_TAG: ${{ needs.build-aseprite.outputs.aseprite_tag }}
-          RPM_VERSION: ${{ needs.build-aseprite.outputs.rpm_version }}
-          RPM_RELEASE: ${{ needs.build-aseprite.outputs.rpm_release }}
-          RPM_PACKAGE_NAME: ${{ needs.build-aseprite.outputs.rpm_package_name }}
+          BUNDLE: ${{ needs.build-aseprite.outputs.bundle }}
+          VERSION: ${{ needs.build-aseprite.outputs.version }}
         run: |
           set -euo pipefail
-
-          release_dir="work/release/aseprite-${ASEPRITE_TAG}-linux-x64"
-          [ -d "${release_dir}" ] || { echo "Release directory not found: ${release_dir}" >&2; exit 1; }
-
-          rpm_top="${PWD}/work/rpmbuild"
-          mkdir -p "${rpm_top}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-
-          source_basename="aseprite-${RPM_VERSION}"
-          tar -C work/release \
-            --transform "s|^aseprite-${ASEPRITE_TAG}-linux-x64|${source_basename}|" \
-            -cJf "${rpm_top}/SOURCES/${source_basename}.tar.xz" \
-            "aseprite-${ASEPRITE_TAG}-linux-x64"
-
-          spec_file="${rpm_top}/SPECS/aseprite.spec"
-          cat > "${spec_file}" <<'EOFSPEC'
+          top="${PWD}/work/rpmbuild"
+          mkdir -p "${top}/SPECS" work/output
+          cat > "${top}/SPECS/aseprite.spec" <<'EOF'
           Name:           aseprite
-          Version:        RPM_VERSION_PLACEHOLDER
-          Release:        RPM_RELEASE_PLACEHOLDER
+          Version:        %{pkg_version}
+          Release:        %{pkg_release}
           Summary:        Animated sprite editor and pixel art tool
           License:        Aseprite-EULA
           URL:            https://www.aseprite.org/
-          Source0:        %{name}-%{version}.tar.xz
+          Source0:        %{bundle}.tar.xz
           ExclusiveArch:  x86_64
+          AutoReqProv:    no
+          Requires:       libstdc++ libX11 libXcursor libXi libXrandr fontconfig mesa-libGL libwebp
 
-          Requires:       libstdc++
-          Requires:       libX11
-          Requires:       libXcursor
-          Requires:       libXi
-          Requires:       libXrandr
-          Requires:       fontconfig
-          Requires:       mesa-libGL
-          Requires:       libwebp
-
-          # Pre-built upstream binary; skip RPM auto-processing that breaks the build
+          # Pre-built binary: skip brp post-processing, debuginfo and build-id links
           %global __os_install_post %{nil}
           %global debug_package %{nil}
-          AutoReqProv:    no
+          %global _build_id_links none
 
           %description
-          Aseprite Linux binary package built in GitHub Actions from the upstream
-          release. Aseprite is an animated sprite editor and pixel art tool.
+          Aseprite binary package built in GitHub Actions from the upstream release.
 
           %prep
-          %setup -q -n %{name}-%{version}
-
-          %build
-          # Pre-built upstream binary; nothing to compile.
+          %setup -q -n %{bundle}
 
           %install
-          rm -rf %{buildroot}
           install -Dm0755 aseprite %{buildroot}%{_libdir}/aseprite/aseprite
           cp -a data %{buildroot}%{_libdir}/aseprite/data
-
           install -dm0755 %{buildroot}%{_bindir}
           printf '#!/bin/sh\nexec %{_libdir}/aseprite/aseprite "$@"\n' > %{buildroot}%{_bindir}/aseprite
           chmod 0755 %{buildroot}%{_bindir}/aseprite
-
-          icon=""
-          for f in data/icons/ase256.png data/icons/ase128.png data/icons/ase64.png; do
-            if [ -f "$f" ]; then icon="$f"; break; fi
-          done
-          if [ -z "$icon" ]; then
-            icon="$(find . -type f \( -iname 'aseprite*.png' -o -iname 'ase*.png' \) 2>/dev/null | head -1 || true)"
-          fi
-          install -dm0755 %{buildroot}%{_datadir}/pixmaps
-          if [ -n "$icon" ]; then
-            install -m0644 "$icon" %{buildroot}%{_datadir}/pixmaps/aseprite.png
-          else
-            touch %{buildroot}%{_datadir}/pixmaps/aseprite.png
-          fi
-
-          install -dm0755 %{buildroot}%{_datadir}/applications
-          cat > %{buildroot}%{_datadir}/applications/aseprite.desktop <<'EOFDESKTOP'
-          [Desktop Entry]
-          Type=Application
-          Name=Aseprite
-          GenericName=Pixel Art Editor
-          Comment=Animated sprite editor and pixel art tool
-          Exec=/usr/bin/aseprite %F
-          Icon=aseprite
-          Terminal=false
-          Categories=Graphics;2DGraphics;RasterGraphics;
-          StartupWMClass=aseprite
-          EOFDESKTOP
-          chmod 0644 %{buildroot}%{_datadir}/applications/aseprite.desktop
-
-          install -dm0755 %{buildroot}%{_datadir}/licenses/%{name}
-          license_file=""
-          for f in LICENSE LICENSE.txt EULA.txt; do
-            if [ -f "$f" ]; then license_file="$f"; break; fi
-          done
-          if [ -n "$license_file" ]; then
-            install -m0644 "$license_file" %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
-          else
-            touch %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
-          fi
+          install -Dm0644 aseprite.desktop %{buildroot}%{_datadir}/applications/aseprite.desktop
+          install -Dm0644 data/icons/ase256.png %{buildroot}%{_datadir}/pixmaps/aseprite.png
+          install -Dm0644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 
           %files
           %{_bindir}/aseprite
@@ -589,84 +384,57 @@ jobs:
           %{_datadir}/applications/aseprite.desktop
           %{_datadir}/pixmaps/aseprite.png
           %{_datadir}/licenses/%{name}/LICENSE
+          EOF
 
-          %changelog
-          * Thu Jan 01 1970 GitHub Actions <actions@github.com> - RPM_VERSION_PLACEHOLDER-RPM_RELEASE_PLACEHOLDER
-          - Automated build from upstream Aseprite release.
-          EOFSPEC
+          rpmbuild -bb \
+            --define "_topdir ${top}" \
+            --define "pkg_version ${VERSION}" \
+            --define "pkg_release ${PKG_RELEASE}" \
+            --define "bundle ${BUNDLE}" \
+            "${top}/SPECS/aseprite.spec"
 
-          sed -i "s|RPM_VERSION_PLACEHOLDER|${RPM_VERSION}|g; s|RPM_RELEASE_PLACEHOLDER|${RPM_RELEASE}|g" "${spec_file}"
-
-          rpmbuild --define "_topdir ${rpm_top}" -bb "${spec_file}"
-
-          rpm_path="$(find "${rpm_top}/RPMS" -type f -name '*.rpm' -print -quit)"
-          [ -n "${rpm_path}" ] || { echo "Failed to locate generated RPM" >&2; exit 1; }
-
-          mkdir -p work/output
-          cp "${rpm_path}" "work/output/${RPM_PACKAGE_NAME}"
-          rpm -qip "work/output/${RPM_PACKAGE_NAME}"
-          rpm -qlp "work/output/${RPM_PACKAGE_NAME}"
+          rpm="${top}/RPMS/x86_64/aseprite-${VERSION}-${PKG_RELEASE}.x86_64.rpm"
+          rpm -qip "${rpm}"
+          rpm -qlp "${rpm}"
+          mv "${rpm}" work/output/
 
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aseprite-rpm-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/output/${{ needs.build-aseprite.outputs.rpm_package_name }}
+          name: rpm
+          path: work/output/*.rpm
           if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   publish-draft-release:
-    needs: [build-aseprite, package-tarball, package-deb, package-arch, package-rpm]
-    if: ${{ always() && needs.build-aseprite.result == 'success' && (needs.package-tarball.result == 'success' || needs.package-tarball.result == 'skipped') && (needs.package-deb.result == 'success' || needs.package-deb.result == 'skipped') && (needs.package-arch.result == 'success' || needs.package-arch.result == 'skipped') && (needs.package-rpm.result == 'success' || needs.package-rpm.result == 'skipped') }}
+    needs: [build-aseprite, package-deb, package-arch, package-rpm]
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
     steps:
-      - name: Create output directory
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: work/final-release
+          merge-multiple: true
+
+      - name: Select release files
+        env:
+          INCLUDE_TARBALL: ${{ github.event_name != 'workflow_dispatch' || inputs.package_tarball }}
         run: |
-          mkdir -p work/final-release
-
-      - name: Download tarball artifact
-        if: ${{ needs.package-tarball.result == 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: aseprite-tarball-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/final-release
-
-      - name: Download deb artifact
-        if: ${{ needs.package-deb.result == 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: aseprite-deb-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/final-release
-
-      - name: Download Arch artifact
-        if: ${{ needs.package-arch.result == 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: aseprite-arch-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/final-release
-
-      - name: Download RPM artifact
-        if: ${{ needs.package-rpm.result == 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: aseprite-rpm-${{ needs.build-aseprite.outputs.aseprite_tag }}
-          path: work/final-release
-
-      - name: List release files
-        run: |
-          if [ -d work/final-release ]; then
-            count=$(find work/final-release -type f | wc -l)
-            echo "Files in final-release: $count"
-            ls -lah work/final-release/
-          else
-            echo "No final-release directory"
-          fi
+          set -euo pipefail
+          [ "${INCLUDE_TARBALL}" = "true" ] || rm -f work/final-release/*-linux-x64.tar.xz
+          ls -lah work/final-release
 
       - name: Publish draft release
         if: ${{ hashFiles('work/final-release/*') != '' }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.build-aseprite.outputs.release_tag }}
-          name: ${{ needs.build-aseprite.outputs.release_name }}
+          tag_name: aseprite-${{ needs.build-aseprite.outputs.aseprite_tag }}-linux-x64
+          name: Aseprite ${{ needs.build-aseprite.outputs.aseprite_tag }} for Linux (x64)
           target_commitish: ${{ github.sha }}
           draft: true
           prerelease: false
