@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-通过 GitHub Actions 自动拉取 [Aseprite](https://www.aseprite.org/) 像素艺术编辑器的上游最新源码并编译打包，生成 Linux 下的 tar.xz、deb、rpm 和 pkg.tar.zst 安装包，无需本地构建。
+通过 GitHub Actions 自动拉取 [Aseprite](https://www.aseprite.org/) 像素艺术编辑器的上游最新源码并编译打包，生成 Linux 下的 tar.xz、deb、rpm 和 pkg.tar.zst 安装包，无需本地构建。所有安装包均内置官方社区的简体中文语言包，全新安装默认显示简体中文，切换或字体说明见[简体中文支持](#简体中文支持)。
 
 ## ⚠️ 重要法律声明
 
