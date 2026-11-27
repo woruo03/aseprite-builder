@@ -52,7 +52,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ clang cmake ninja-build libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev
+          sudo apt-get install -y g++ clang cmake ninja-build ccache libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev
 
       - name: Resolve upstream metadata
         id: metadata
@@ -70,37 +70,54 @@ jobs:
           fi
           tag="$(jq -r '.tag_name // empty' <<<"${release_json}")"
           source_url="$(jq -r 'first(.assets[] | select(.name | test("^Aseprite-.*-Source\\.zip$")) | .browser_download_url) // empty' <<<"${release_json}")"
-          skia_url="$(api "aseprite/skia/releases?per_page=100" | jq -r --arg sel "${SKIA_RELEASE}" '
-            first(.[] | select((.tag_name // "") == $sel or ((.tag_name // "") | startswith($sel + "-")))
-              | .assets[] | select(.name == "Skia-Linux-Release-x64.zip") | .browser_download_url) // empty')"
+          skia_info="$(api "aseprite/skia/releases?per_page=100" | jq -r --arg sel "${SKIA_RELEASE}" '
+            first(.[] | select((.tag_name // "") == $sel or ((.tag_name // "") | startswith($sel + "-"))) as $rel
+              | $rel.assets[] | select(.name == "Skia-Linux-Release-x64.zip")
+              | "\($rel.tag_name)\t\(.browser_download_url)") // empty')"
+          IFS=$'\t' read -r skia_tag skia_url <<<"${skia_info}"
           version="$(sed -E 's/^v//; s/[^A-Za-z0-9.]+/./g; s/^\.+//; s/\.+$//' <<<"${tag}")"
 
-          for var in tag source_url skia_url version; do
+          for var in tag source_url skia_tag skia_url version; do
             [ -n "${!var}" ] || { echo "::error::Failed to resolve ${var}"; exit 1; }
           done
           echo "Aseprite ${tag} (version ${version}): ${source_url}"
-          echo "Skia: ${skia_url}"
+          echo "Skia ${skia_tag}: ${skia_url}"
 
           {
             echo "aseprite_tag=${tag}"
             echo "version=${version}"
             echo "bundle=aseprite-${tag}-linux-x64"
             echo "source_url=${source_url}"
+            echo "skia_tag=${skia_tag}"
             echo "skia_url=${skia_url}"
           } >> "${GITHUB_OUTPUT}"
+
+      - name: Cache Skia library
+        id: cache-skia
+        uses: actions/cache@v4
+        with:
+          path: work/skia
+          key: skia-linux-x64-${{ steps.metadata.outputs.skia_tag }}
 
       - name: Download Aseprite source and Skia
         env:
           SOURCE_URL: ${{ steps.metadata.outputs.source_url }}
           SKIA_URL: ${{ steps.metadata.outputs.skia_url }}
+          SKIA_CACHE_HIT: ${{ steps.cache-skia.outputs.cache-hit }}
         run: |
           set -euo pipefail
           mkdir -p work/src work/skia
           curl -fsSL --retry 3 --retry-delay 2 "${SOURCE_URL}" -o work/source.zip
-          curl -fsSL --retry 3 --retry-delay 2 "${SKIA_URL}" -o work/skia.zip
           unzip -q work/source.zip -d work/src
-          unzip -q work/skia.zip -d work/skia
-          rm -f work/source.zip work/skia.zip
+          rm -f work/source.zip
+
+          if [ "${SKIA_CACHE_HIT}" != "true" ]; then
+            curl -fsSL --retry 3 --retry-delay 2 "${SKIA_URL}" -o work/skia.zip
+            unzip -q work/skia.zip -d work/skia
+            rm -f work/skia.zip
+          else
+            echo "Using cached Skia from work/skia"
+          fi
 
           cmakelists="$(find work/src -maxdepth 2 -name CMakeLists.txt -printf '%d %p\n' | sort -n | awk 'NR == 1 { sub(/^[0-9]+ /, ""); print }')"
           [ -n "${cmakelists}" ] || { echo "::error::Aseprite CMakeLists.txt not found"; exit 1; }
@@ -146,16 +163,28 @@ jobs:
           PY
           grep -n 'id="language"' "${pref_xml}"
 
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: aseprite-linux-x64-${{ env.SKIA_RELEASE }}-clang
+          max-size: 1G
+          evict-old-files: job
+
       - name: Build Aseprite
         env:
           CC: clang
           CXX: clang++
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: include_file_mtime,time_macros,pch_defines
         run: |
           set -euo pipefail
           cmake -S "${SOURCE_DIR}" -B work/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++ \
             -DCMAKE_EXE_LINKER_FLAGS:STRING="-stdlib=libstdc++ -Wl,--as-needed" \
+            -DENABLE_CCACHE=ON \
             -DLAF_BACKEND=skia \
             -DSKIA_DIR="${SKIA_DIR}" \
             -DSKIA_LIBRARY_DIR="${SKIA_DIR}/out/Release-x64" \

@@ -87,6 +87,7 @@ aseprite
 - 自动检测 Aseprite 最新版本，无需手动指定
 - 内置官方简体中文语言包（构建时自动拉取 `aseprite/strings`），全新安装默认简体中文
 - 使用预编译的 `m124` 分支 Skia 图形库
+- 支持 `ccache` 编译缓存与 Skia 预编译库缓存，加速重复构建与版本升级编译
 - 使用 Clang + libstdc++ 工具链编译
 - 支持 tar.xz、deb、rpm、pkg.tar.zst 四种打包格式
 - deb 包通过 `dpkg-shlibdeps` 动态解析运行时依赖
@@ -116,7 +117,7 @@ aseprite
 
 工作流由 5 个串行与并行的 job 组成：
 
-1. **build-aseprite**：解析上游 Aseprite 与 Skia（`m124`）版本元数据并下载源码与预编译 Skia 库；拉取官方 `aseprite/strings` 中的 `zh_Hans.ini` 放入 `data/strings/`，并将 `data/pref.xml` 默认语言设为 `zh_Hans`；随后使用 Clang（libstdc++）+ CMake + Ninja 完成编译，strip 后复制 `data/`、`LICENSE` 和 `aseprite.desktop` 生成发布目录，最终打包为 `aseprite-<tag>-linux-x64.tar.xz`（同时作为后续打包任务的输入）
+1. **build-aseprite**：解析上游 Aseprite 与 Skia（`m124`）版本元数据，按缓存命中情况复用或下载预编译 Skia 库并拉取源码；获取官方 `aseprite/strings` 中的 `zh_Hans.ini` 放入 `data/strings/`，并将 `data/pref.xml` 默认语言设为 `zh_Hans`；随后启用 `ccache` 并使用 Clang（libstdc++）+ CMake + Ninja 完成编译，strip 后复制 `data/`、`LICENSE` 和 `aseprite.desktop` 生成发布目录，最终打包为 `aseprite-<tag>-linux-x64.tar.xz`（同时作为后续打包任务的输入）
 2. **package-deb**：基于 tar.xz，使用 `dpkg-shlibdeps` 解析运行时依赖并通过 `dpkg-deb` 生成 `.deb`
 3. **package-arch**（在 `archlinux:base-devel` 容器中）：基于 tar.xz 生成 `PKGBUILD` 并执行 `makepkg` 产出 `.pkg.tar.zst`
 4. **package-rpm**（在 `fedora:latest` 容器中）：基于 tar.xz 生成 `.spec` 并执行 `rpmbuild` 产出 `.rpm`
