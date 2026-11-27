@@ -33,6 +33,9 @@ If you don't want to compile Aseprite from source, pre-built packages
 are available from the [Aseprite Builder for Linux](https://github.com/woruo03/aseprite-builder)
 project. These packages are generated automatically from the latest
 Aseprite release via GitHub Actions and are kept as draft releases.
+They also bundle the official Simplified Chinese (`zh_Hans`) translation
+and set it as the default language on first launch (you can switch back
+to English anytime in Preferences).
 
 ## Fedora / RHEL
 

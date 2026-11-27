@@ -38,6 +38,7 @@ permissions:
 env:
   SKIA_RELEASE: m124 # aseprite/skia release tag (prefix)
   PKG_RELEASE: "1" # deb revision / Arch pkgrel / RPM release
+  STRINGS_ZH_HANS_URL: https://raw.githubusercontent.com/aseprite/strings/main/zh_Hans.ini
 
 jobs:
   build-aseprite:
@@ -109,6 +110,42 @@ jobs:
           echo "SOURCE_DIR=$(realpath "$(dirname "${cmakelists}")")" >> "${GITHUB_ENV}"
           echo "SKIA_DIR=$(realpath "${skia_lib%/out/Release-x64/libskia.a}")" >> "${GITHUB_ENV}"
 
+      - name: Add Simplified Chinese localization
+        run: |
+          set -euo pipefail
+          mkdir -p work/i18n
+          curl -fsSL --retry 3 --retry-delay 2 "${STRINGS_ZH_HANS_URL}" -o work/i18n/zh_Hans.ini
+          grep -q '^display_name[[:space:]]*=' work/i18n/zh_Hans.ini || {
+            echo "::error::Downloaded zh_Hans.ini is missing display_name"
+            exit 1
+          }
+          install -Dm0644 work/i18n/zh_Hans.ini "${SOURCE_DIR}/data/strings/zh_Hans.ini"
+
+          pref_xml="${SOURCE_DIR}/data/pref.xml"
+          [ -f "${pref_xml}" ] || { echo "::error::${pref_xml} not found"; exit 1; }
+          python3 - "${pref_xml}" <<'PY'
+          import re, sys
+
+          path = sys.argv[1]
+          with open(path, encoding="utf-8") as f:
+              text = f.read()
+
+          def replace_lang(match):
+              tag = match.group(0)
+              new_tag, n = re.subn(r'default="&quot;en&quot;"', 'default="&quot;zh_Hans&quot;"', tag, count=1)
+              if n != 1:
+                  sys.exit(f"::error::Unexpected default attribute in language option: {tag}")
+              return new_tag
+
+          new_text, count = re.subn(r'<option\b[^>]*\bid="language"[^>]*/>', replace_lang, text)
+          if count != 1:
+              sys.exit(f"::error::Expected 1 language option in {path}, found {count}")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(new_text)
+          PY
+          grep -n 'id="language"' "${pref_xml}"
+
       - name: Build Aseprite
         env:
           CC: clang
@@ -136,6 +173,7 @@ jobs:
           strip --strip-unneeded "${dest}/aseprite"
           cp -a work/build/bin/data "${dest}/data"
           [ -f "${dest}/data/icons/ase256.png" ] || { echo "::error::data/icons/ase256.png not found"; exit 1; }
+          [ -s "${dest}/data/strings/zh_Hans.ini" ] || { echo "::error::data/strings/zh_Hans.ini not found"; exit 1; }
 
           license=""
           for f in LICENSE LICENSE.txt EULA.txt; do
@@ -234,6 +272,10 @@ jobs:
           deb="work/output/aseprite_${VERSION}-${PKG_RELEASE}_amd64.deb"
           dpkg-deb --build --root-owner-group -Zxz -z9 "${root}" "${deb}"
           dpkg-deb -I "${deb}"
+          dpkg-deb -c "${deb}" | grep -qF './usr/lib/aseprite/data/strings/zh_Hans.ini' || {
+            echo "::error::Missing zh_Hans.ini in ${deb}"
+            exit 1
+          }
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
@@ -304,6 +346,7 @@ jobs:
           pacman -Qip "${pkg}"
           listing="$(pacman -Qlp "${pkg}")"
           for p in /usr/bin/aseprite /usr/lib/aseprite/aseprite /usr/lib/aseprite/data/ \
+                   /usr/lib/aseprite/data/strings/zh_Hans.ini \
                    /usr/share/applications/aseprite.desktop /usr/share/pixmaps/aseprite.png \
                    /usr/share/licenses/aseprite-bin/LICENSE; do
             grep -qF " ${p}" <<<"${listing}" || { echo "::error::Missing path in package: ${p}"; exit 1; }
@@ -396,6 +439,10 @@ jobs:
           rpm="${top}/RPMS/x86_64/aseprite-${VERSION}-${PKG_RELEASE}.x86_64.rpm"
           rpm -qip "${rpm}"
           rpm -qlp "${rpm}"
+          rpm -qlp "${rpm}" | grep -qF '/aseprite/data/strings/zh_Hans.ini' || {
+            echo "::error::Missing zh_Hans.ini in ${rpm}"
+            exit 1
+          }
           mv "${rpm}" work/output/
 
       - name: Upload RPM artifact
