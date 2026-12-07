@@ -520,10 +520,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.publish.outputs.id }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.release_tag }}
         run: |
           set -euo pipefail
-          # softprops/action-gh-release skips updating body when reusing an existing draft release
+          # softprops/action-gh-release skips updating body when reusing an existing draft release;
+          # pass tag_name explicitly so GitHub does not reset the draft tag to "untagged-*"
           gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -f tag_name="${RELEASE_TAG}" \
             -F draft=true \
             -F body=@work/release-body.md \
             --jq '{id, tag_name, draft, body_len: ((.body // "") | length)}'
