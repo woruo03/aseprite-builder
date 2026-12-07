@@ -299,7 +299,7 @@ jobs:
            Aseprite binary package built from the upstream release in GitHub Actions.
           EOF
 
-          deb="work/final-release/aseprite_${VERSION}-${PKG_RELEASE}_amd64.deb"
+          deb="work/final-release/${BUNDLE}.deb"
           dpkg-deb --build --root-owner-group -Zxz -z9 "${root}" "${deb}"
           dpkg-deb -I "${deb}"
           deb_listing="$(dpkg-deb -c "${deb}")"
@@ -375,8 +375,9 @@ jobs:
                    /usr/share/licenses/aseprite-bin/LICENSE; do
             grep -qxF "aseprite-bin ${p}" <<<"${listing}" || { echo "::error::Missing path in package: ${p}"; exit 1; }
           done
-          install -m0644 "${pkg}" "/output/${pkg}"
-          chown "${HOST_UID}:${HOST_GID}" "/output/${pkg}"
+          out_pkg="${BUNDLE}.pkg.tar.zst"
+          install -m0644 "${pkg}" "/output/${out_pkg}"
+          chown "${HOST_UID}:${HOST_GID}" "/output/${out_pkg}"
           DOCKER_EOF
 
       - name: Create RPM package
@@ -459,7 +460,7 @@ jobs:
                    "${licensedir}/aseprite/LICENSE"; do
             grep -qxF "${p}" <<<"${rpm_listing}" || { echo "::error::Missing path in RPM: ${p}"; exit 1; }
           done
-          out_name="$(basename "${rpm}")"
+          out_name="${BUNDLE}.rpm"
           install -m0644 "${rpm}" "/output/${out_name}"
           chown "${HOST_UID}:${HOST_GID}" "/output/${out_name}"
           DOCKER_EOF

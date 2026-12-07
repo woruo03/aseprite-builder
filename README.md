@@ -32,12 +32,12 @@
 
 构建完成后，在 GitHub Releases 下载以下文件之一：
 
-| 文件格式                      | 适用系统      | 优点                   |
-| ----------------------------- | ------------- | ---------------------- |
-| `aseprite-*-linux-x64.tar.xz` | 所有Linux     | 无需root，便携式，通用 |
-| `aseprite_*.deb`              | Debian/Ubuntu | 系统集成，自动依赖     |
-| `aseprite-*.x86_64.rpm`       | Fedora/RHEL   | RPM原生格式            |
-| `aseprite-bin-*.pkg.tar.zst`  | Arch Linux    | Arch原生格式           |
+| 文件格式                           | 适用系统      | 优点                   |
+| ---------------------------------- | ------------- | ---------------------- |
+| `aseprite-*-linux-x64.tar.xz`      | 所有Linux     | 无需root，便携式，通用 |
+| `aseprite-*-linux-x64.deb`         | Debian/Ubuntu | 系统集成，自动依赖     |
+| `aseprite-*-linux-x64.rpm`         | Fedora/RHEL   | RPM原生格式            |
+| `aseprite-*-linux-x64.pkg.tar.zst` | Arch Linux    | Arch原生格式           |
 
 **注意**：仅支持 amd64 (x86_64) 架构。
 
@@ -46,14 +46,14 @@
 **tar.xz 归档**：
 
 ```bash
-tar -xJf aseprite-*.tar.xz
-./aseprite-*/aseprite
+tar -xJf aseprite-*-linux-x64.tar.xz
+./aseprite-*-linux-x64/aseprite
 ```
 
 **deb 包**（Debian/Ubuntu）：
 
 ```bash
-sudo dpkg -i aseprite_*.deb
+sudo dpkg -i aseprite-*-linux-x64.deb
 sudo apt-get install -f   # 若有缺失依赖则自动补全
 aseprite
 ```
@@ -61,14 +61,14 @@ aseprite
 **rpm 包**（Fedora/RHEL）：
 
 ```bash
-sudo dnf install ./aseprite-*.x86_64.rpm
+sudo dnf install ./aseprite-*-linux-x64.rpm
 aseprite
 ```
 
 **pkg.tar.zst 包**（Arch）：
 
 ```bash
-sudo pacman -U aseprite-bin-*.pkg.tar.zst
+sudo pacman -U aseprite-*-linux-x64.pkg.tar.zst
 aseprite
 ```
 
@@ -216,10 +216,10 @@ aseprite --version
 ### Q: 如何查看版本信息？
 
 ```bash
-./aseprite --version                     # 二进制版本
-dpkg -I ./aseprite_*.deb                 # deb包信息
-rpm -qip ./aseprite-*.x86_64.rpm         # RPM包信息
-pacman -Qip ./aseprite-bin-*.pkg.tar.zst # Arch包信息
+./aseprite --version                             # 二进制版本
+dpkg -I ./aseprite-*-linux-x64.deb               # deb包信息
+rpm -qip ./aseprite-*-linux-x64.rpm              # RPM包信息
+pacman -Qip ./aseprite-*-linux-x64.pkg.tar.zst   # Arch包信息
 ```
 
 ### Q: 如何自动化构建（如每周）？
