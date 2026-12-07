@@ -1,9 +1,6 @@
 name: Build Aseprite for Linux
 
 on:
-  push:
-    tags:
-      - "*"
   workflow_dispatch:
     inputs:
       aseprite_tag:
@@ -41,18 +38,25 @@ env:
   STRINGS_ZH_HANS_URL: https://raw.githubusercontent.com/aseprite/strings/main/zh_Hans.ini
 
 jobs:
-  build-aseprite:
+  build-and-package:
+    name: Build and Package Aseprite
     runs-on: ubuntu-latest
-    outputs:
-      aseprite_tag: ${{ steps.metadata.outputs.aseprite_tag }}
-      version: ${{ steps.metadata.outputs.version }}
-      bundle: ${{ steps.metadata.outputs.bundle }}
+    permissions:
+      contents: write
 
     steps:
-      - name: Install build dependencies
+      - name: Validate packaging selection
+        env:
+          INCLUDE_TARBALL: ${{ github.event_name != 'workflow_dispatch' || inputs.package_tarball }}
+          INCLUDE_DEB: ${{ github.event_name != 'workflow_dispatch' || inputs.package_deb }}
+          INCLUDE_ARCH: ${{ github.event_name != 'workflow_dispatch' || inputs.package_arch }}
+          INCLUDE_RPM: ${{ github.event_name != 'workflow_dispatch' || inputs.package_rpm }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y g++ clang cmake ninja-build ccache libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev
+          set -euo pipefail
+          if [ "${INCLUDE_TARBALL}" != "true" ] && [ "${INCLUDE_DEB}" != "true" ] && [ "${INCLUDE_ARCH}" != "true" ] && [ "${INCLUDE_RPM}" != "true" ]; then
+            echo "::error::At least one package format must be enabled"
+            exit 1
+          fi
 
       - name: Resolve upstream metadata
         id: metadata
@@ -80,17 +84,38 @@ jobs:
           for var in tag source_url skia_tag skia_url version; do
             [ -n "${!var}" ] || { echo "::error::Failed to resolve ${var}"; exit 1; }
           done
+          bundle="aseprite-${tag}-linux-x64"
           echo "Aseprite ${tag} (version ${version}): ${source_url}"
           echo "Skia ${skia_tag}: ${skia_url}"
 
           {
             echo "aseprite_tag=${tag}"
             echo "version=${version}"
-            echo "bundle=aseprite-${tag}-linux-x64"
+            echo "bundle=${bundle}"
+            echo "release_tag=${bundle}"
             echo "source_url=${source_url}"
             echo "skia_tag=${skia_tag}"
             echo "skia_url=${skia_url}"
           } >> "${GITHUB_OUTPUT}"
+
+      - name: Verify target tag is not already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          releases_json="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          published_url="$(jq -r --arg tag "${RELEASE_TAG}" 'first(.[][] | select(.tag_name == $tag and .draft == false) | .html_url) // empty' <<<"${releases_json}")"
+          if [ -n "${published_url}" ]; then
+            echo "::error::Refusing to proceed: a published (non-draft) release already exists for tag '${RELEASE_TAG}' (${published_url}). Per Aseprite EULA §2(b), compiled binaries must not be uploaded to a published release."
+            exit 1
+          fi
+          echo "Verified: no published release exists for tag '${RELEASE_TAG}'"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang cmake ninja-build ccache dpkg-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev
 
       - name: Cache Skia library
         id: cache-skia
@@ -197,7 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           dest="work/release/${BUNDLE}"
-          mkdir -p "${dest}" work/output
+          mkdir -p "${dest}" work/tarball work/final-release
           install -m0755 work/build/bin/aseprite "${dest}/aseprite"
           strip --strip-unneeded "${dest}/aseprite"
           cp -a work/build/bin/data "${dest}/data"
@@ -225,44 +250,20 @@ jobs:
           StartupWMClass=aseprite
           EOF
 
-          XZ_OPT=-T0 tar --owner=0 --group=0 -C work/release -cJf "work/output/${BUNDLE}.tar.xz" "${BUNDLE}"
-          ls -lh work/output
-
-      - name: Upload tarball artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: tarball
-          path: work/output/*.tar.xz
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  package-deb:
-    needs: build-aseprite
-    if: github.event_name != 'workflow_dispatch' || inputs.package_deb
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Install deb packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y dpkg-dev libgl1 libx11-6 libxcursor1 libxi6 libxrandr2 libfontconfig1
-
-      - name: Download tarball
-        uses: actions/download-artifact@v4
-        with:
-          name: tarball
-          path: work
+          XZ_OPT=-T0 tar --owner=0 --group=0 -C work/release -cJf "work/tarball/${BUNDLE}.tar.xz" "${BUNDLE}"
+          ls -lh work/tarball
 
       - name: Create deb package
+        if: github.event_name != 'workflow_dispatch' || inputs.package_deb
         env:
-          BUNDLE: ${{ needs.build-aseprite.outputs.bundle }}
-          VERSION: ${{ needs.build-aseprite.outputs.version }}
+          BUNDLE: ${{ steps.metadata.outputs.bundle }}
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           set -euo pipefail
-          tar -C work -xJf "work/${BUNDLE}.tar.xz"
-          src="work/${BUNDLE}"
-          root="work/pkgroot"
+          mkdir -p work/deb work/final-release
+          tar -C work/deb -xJf "work/tarball/${BUNDLE}.tar.xz"
+          src="work/deb/${BUNDLE}"
+          root="work/deb/pkgroot"
 
           install -Dm0755 "${src}/aseprite" "${root}/usr/lib/aseprite/aseprite"
           cp -a "${src}/data" "${root}/usr/lib/aseprite/data"
@@ -274,10 +275,10 @@ jobs:
           install -Dm0644 "${src}/LICENSE" "${root}/usr/share/doc/aseprite/copyright"
 
           # dpkg-shlibdeps refuses to run without a debian/control in the current directory
-          mkdir -p work/shlibs/debian
-          printf 'Source: aseprite\n\nPackage: aseprite\nArchitecture: amd64\n' > work/shlibs/debian/control
+          mkdir -p work/deb/shlibs/debian
+          printf 'Source: aseprite\n\nPackage: aseprite\nArchitecture: amd64\n' > work/deb/shlibs/debian/control
           bin="$(realpath "${root}/usr/lib/aseprite/aseprite")"
-          depends="$(cd work/shlibs && dpkg-shlibdeps -O "${bin}" | sed -n 's/^shlibs:Depends=//p')" || depends=""
+          depends="$(cd work/deb/shlibs && dpkg-shlibdeps -O "${bin}" | sed -n 's/^shlibs:Depends=//p')" || depends=""
           if [ -z "${depends}" ]; then
             echo "::warning::dpkg-shlibdeps failed, using fallback dependency list"
             depends="libc6, libstdc++6, libx11-6, libxcursor1, libxi6, libxrandr2, libgl1, libfontconfig1"
@@ -298,8 +299,7 @@ jobs:
            Aseprite binary package built from the upstream release in GitHub Actions.
           EOF
 
-          mkdir -p work/output
-          deb="work/output/aseprite_${VERSION}-${PKG_RELEASE}_amd64.deb"
+          deb="work/final-release/aseprite_${VERSION}-${PKG_RELEASE}_amd64.deb"
           dpkg-deb --build --root-owner-group -Zxz -z9 "${root}" "${deb}"
           dpkg-deb -I "${deb}"
           deb_listing="$(dpkg-deb -c "${deb}")"
@@ -310,36 +310,27 @@ jobs:
             grep -qxF "${p}" <<<"${deb_paths}" || { echo "::error::Missing path in deb: ${p}"; exit 1; }
           done
 
-      - name: Upload deb artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: deb
-          path: work/output/*.deb
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  package-arch:
-    needs: build-aseprite
-    if: github.event_name != 'workflow_dispatch' || inputs.package_arch
-    runs-on: ubuntu-latest
-    container:
-      image: archlinux:base-devel
-
-    steps:
-      - name: Download tarball
-        uses: actions/download-artifact@v4
-        with:
-          name: tarball
-          path: work/arch
-
       - name: Build Arch package
+        if: github.event_name != 'workflow_dispatch' || inputs.package_arch
         env:
-          BUNDLE: ${{ needs.build-aseprite.outputs.bundle }}
-          VERSION: ${{ needs.build-aseprite.outputs.version }}
+          BUNDLE: ${{ steps.metadata.outputs.bundle }}
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           set -euo pipefail
-          cd work/arch
+          mkdir -p work/final-release
+          docker run --rm -i \
+            -e BUNDLE="${BUNDLE}" \
+            -e VERSION="${VERSION}" \
+            -e PKG_RELEASE="${PKG_RELEASE}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "${PWD}/work/tarball:/input:ro" \
+            -v "${PWD}/work/final-release:/output" \
+            archlinux:base-devel \
+            bash -euo pipefail -s <<'DOCKER_EOF'
+          mkdir -p /tmp/archbuild
+          cp "/input/${BUNDLE}.tar.xz" /tmp/archbuild/
+          cd /tmp/archbuild
           {
             echo "pkgver=${VERSION}"
             echo "pkgrel=${PKG_RELEASE}"
@@ -384,43 +375,32 @@ jobs:
                    /usr/share/licenses/aseprite-bin/LICENSE; do
             grep -qxF "aseprite-bin ${p}" <<<"${listing}" || { echo "::error::Missing path in package: ${p}"; exit 1; }
           done
-          mkdir -p ../output
-          mv "${pkg}" ../output/
-
-      - name: Upload Arch package artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: arch
-          path: work/output/*.pkg.tar.zst
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  package-rpm:
-    needs: build-aseprite
-    if: github.event_name != 'workflow_dispatch' || inputs.package_rpm
-    runs-on: ubuntu-latest
-    container:
-      image: fedora:latest
-
-    steps:
-      - name: Install RPM packaging dependencies
-        run: dnf install -y rpm-build tar xz
-
-      - name: Download tarball
-        uses: actions/download-artifact@v4
-        with:
-          name: tarball
-          path: work/rpmbuild/SOURCES
+          install -m0644 "${pkg}" "/output/${pkg}"
+          chown "${HOST_UID}:${HOST_GID}" "/output/${pkg}"
+          DOCKER_EOF
 
       - name: Create RPM package
+        if: github.event_name != 'workflow_dispatch' || inputs.package_rpm
         env:
-          BUNDLE: ${{ needs.build-aseprite.outputs.bundle }}
-          VERSION: ${{ needs.build-aseprite.outputs.version }}
+          BUNDLE: ${{ steps.metadata.outputs.bundle }}
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           set -euo pipefail
-          top="${PWD}/work/rpmbuild"
-          mkdir -p "${top}/SPECS" work/output
+          mkdir -p work/final-release
+          docker run --rm -i \
+            -e BUNDLE="${BUNDLE}" \
+            -e VERSION="${VERSION}" \
+            -e PKG_RELEASE="${PKG_RELEASE}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "${PWD}/work/tarball:/input:ro" \
+            -v "${PWD}/work/final-release:/output" \
+            fedora:latest \
+            bash -euo pipefail -s <<'DOCKER_EOF'
+          dnf install -y rpm-build tar xz
+          top="/tmp/rpmbuild"
+          mkdir -p "${top}/SOURCES" "${top}/SPECS"
+          cp "/input/${BUNDLE}.tar.xz" "${top}/SOURCES/"
           cat > "${top}/SPECS/aseprite.spec" <<'EOF'
           Name:           aseprite
           Version:        %{pkg_version}
@@ -479,45 +459,52 @@ jobs:
                    "${licensedir}/aseprite/LICENSE"; do
             grep -qxF "${p}" <<<"${rpm_listing}" || { echo "::error::Missing path in RPM: ${p}"; exit 1; }
           done
-          mv "${rpm}" work/output/
+          out_name="$(basename "${rpm}")"
+          install -m0644 "${rpm}" "/output/${out_name}"
+          chown "${HOST_UID}:${HOST_GID}" "/output/${out_name}"
+          DOCKER_EOF
 
-      - name: Upload RPM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: rpm
-          path: work/output/*.rpm
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  publish-draft-release:
-    needs: [build-aseprite, package-deb, package-arch, package-rpm]
-    if: ${{ always() && needs.build-aseprite.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download package artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: work/final-release
-          merge-multiple: true
-
-      - name: Select release files
+      - name: Prepare release files
         env:
+          BUNDLE: ${{ steps.metadata.outputs.bundle }}
           INCLUDE_TARBALL: ${{ github.event_name != 'workflow_dispatch' || inputs.package_tarball }}
         run: |
           set -euo pipefail
-          [ "${INCLUDE_TARBALL}" = "true" ] || rm -f work/final-release/*-linux-x64.tar.xz
+          mkdir -p work/final-release
+          if [ "${INCLUDE_TARBALL}" = "true" ]; then
+            cp "work/tarball/${BUNDLE}.tar.xz" work/final-release/
+          fi
           ls -lah work/final-release
+
+      - name: Re-verify target tag is not already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          releases_json="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          published_url="$(jq -r --arg tag "${RELEASE_TAG}" 'first(.[][] | select(.tag_name == $tag and .draft == false) | .html_url) // empty' <<<"${releases_json}")"
+          if [ -n "${published_url}" ]; then
+            echo "::error::Refusing to upload binaries: a published (non-draft) release already exists for tag '${RELEASE_TAG}' (${published_url}). Per Aseprite EULA §2(b), compiled binaries must not be uploaded to a published release."
+            exit 1
+          fi
+          echo "Verified: no published release exists for tag '${RELEASE_TAG}'"
 
       - name: Publish draft release
         if: ${{ hashFiles('work/final-release/*') != '' }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: aseprite-${{ needs.build-aseprite.outputs.aseprite_tag }}-linux-x64
-          name: Aseprite ${{ needs.build-aseprite.outputs.aseprite_tag }} for Linux (x64)
+          tag_name: ${{ steps.metadata.outputs.release_tag }}
+          name: Aseprite ${{ steps.metadata.outputs.aseprite_tag }} for Linux (x64)
+          body: |
+            > [!CAUTION]
+            > **请勿点击 “Publish release” 公开发布！/ DO NOT PUBLISH THIS DRAFT RELEASE!**
+            >
+            > 根据 [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt) 第 2(b) 条与第 2(g) 条，编译生成的 Aseprite 二进制文件**仅限个人使用，严禁向第三方公开分发**。
+            >
+            > Per [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt) §§ 2(b) and 2(g), compiled Aseprite binaries are strictly for **personal use only** and must **not** be published or distributed to third parties.
+            >
+            > 请直接在此草稿页面下载所需安装包，并始终保持草稿（Draft）状态。
           target_commitish: ${{ github.sha }}
           draft: true
           prerelease: false

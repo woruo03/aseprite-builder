@@ -8,14 +8,12 @@
 
 ## ⚠️ 重要法律声明
 
-**本项目仅供个人使用**。为尊重 Aseprite 的商业许可：
+**本项目为非官方社区构建脚本，与 Aseprite 开发商 Igara Studio S.A. 无任何关联，仅供个人使用**。为严格遵守 [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt)（第 2(b) 条禁止向第三方分发副本、第 2(g) 条仅允许出于个人目的或贡献代码来编译源码）：
 
-- **禁止公开发布**：构建的二进制文件只能保持为 GitHub Releases 草稿，不可发布
-- **仅限个人使用**：不得分发、共享或用于商业目的
-- **必须 Fork**：用户需 Fork 到自己账户后再构建
-- **遵守 EULA**：使用前需阅读 [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt)
-
-本项目代码遵循 MIT 许可证。
+- **禁止公开发布**：构建的二进制文件只能保持为 GitHub Releases 草稿（Draft），严禁点击发布或对外分享下载链接
+- **仅限个人使用**：不得分发、转售、共享或用于违反 EULA 的用途
+- **自行构建**：请 Fork（或导入至私有仓库）到自己账户后再运行构建，本仓库不对外提供任何预编译安装包
+- **许可证边界**：本仓库的构建工作流脚本与文档采用 [MIT 许可证](LICENSE)；构建时拉取的 Aseprite 源码及生成的二进制产物**不适用 MIT**，始终完全受 [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt) 约束
 
 ## 快速开始
 
@@ -23,8 +21,10 @@
 1. Fork 本仓库到你的账户
 2. 进入 Actions → Build Aseprite for Linux
 3. 点击 Run workflow → Run workflow
-4. 等待完成后在 Releases 下载草稿中的产物
+4. 等待完成后在 Releases 下载草稿（Draft）中的产物，切勿点击 Publish release
 ```
+
+> **更推荐的私有仓库用法**：GitHub 不允许将公开仓库直接 Fork 为私有仓库。虽然本工作流已彻底移除 Actions Artifacts 暴露，但公开 Fork 仍存在手滑误点 “Publish release” 的风险。建议通过 GitHub 的 **Import repository** 或本地 `git clone` 推送至你自己的**私有仓库**后再运行构建（GitHub Free 账户每月自带 2000 分钟私有 Actions 免费额度），从物理上杜绝公开泄露。
 
 构建默认使用上游最新的 Aseprite 版本。
 
@@ -90,18 +90,16 @@ aseprite
 - 支持 `ccache` 编译缓存与 Skia 预编译库缓存，加速重复构建与版本升级编译
 - 使用 Clang + libstdc++ 工具链编译
 - 支持 tar.xz、deb、rpm、pkg.tar.zst 四种打包格式
-- deb 包通过 `dpkg-shlibdeps` 动态解析运行时依赖
-- rpm 包在 `fedora:latest` 容器中构建，Arch 包在 `archlinux:base-devel` 容器中构建
-- 集成桌面快捷方式和菜单（Desktop Entry 与图标）
-- tar.xz 内附 `aseprite.desktop` 桌面文件
-- 产物以 Release 草稿形式保存，防止意外公开发布
+- 单 Job（`ubuntu-latest`）完成全部编译与打包：deb 包在宿主机通过 `dpkg-shlibdeps` 动态解析运行时依赖，Arch 与 RPM 包分别通过 `docker run` 在 `archlinux:base-devel` 与 `fedora:latest` 容器中构建
+- **零 Actions Artifacts 暴露**：全程不调用 `actions/upload-artifact`，彻底消除公开仓库构建时的中间产物下载窗口
+- 集成桌面快捷方式和菜单（Desktop Entry 与图标），tar.xz 内附 `aseprite.desktop`
+- 产物仅以 Release 草稿（Draft）形式保存，草稿正文内置 EULA 防误发警示，并拒绝覆盖同名已公开 Release
 
 ## GitHub Actions工作流
 
 ### 触发方式
 
-- **手动触发**：在 Actions 界面点击 Run workflow，可按需勾选打包格式
-- **标签触发**：推送任意标签时自动运行，并构建全部四种格式
+- **手动触发（`workflow_dispatch`）**：在 Actions 界面点击 Run workflow，可按需勾选打包格式（已移除 `push: tags` 触发，避免因误发布 Release 创建 Tag 或给脚本打 Tag 而意外触发编译）
 
 ### 工作流参数（仅手动触发时生效）
 
@@ -115,21 +113,23 @@ aseprite
 
 ### 构建流程
 
-工作流由 5 个串行与并行的 job 组成：
+工作流采用单 Job（`build-and-package`，运行于 `ubuntu-latest`），全程在 Runner 本地磁盘完成编译与多格式打包，**不上传任何 Actions Artifacts**：
 
-1. **build-aseprite**：解析上游 Aseprite 与 Skia（`m124`）版本元数据，按缓存命中情况复用或下载预编译 Skia 库并拉取源码；获取官方 `aseprite/strings` 中的 `zh_Hans.ini` 放入 `data/strings/`，并将 `data/pref.xml` 默认语言设为 `zh_Hans`；随后启用 `ccache` 并使用 Clang（libstdc++）+ CMake + Ninja 完成编译，strip 后复制 `data/`、`LICENSE` 和 `aseprite.desktop` 生成发布目录，最终打包为 `aseprite-<tag>-linux-x64.tar.xz`（同时作为后续打包任务的输入）
-2. **package-deb**：基于 tar.xz，使用 `dpkg-shlibdeps` 解析运行时依赖并通过 `dpkg-deb` 生成 `.deb`
-3. **package-arch**（在 `archlinux:base-devel` 容器中）：基于 tar.xz 生成 `PKGBUILD` 并执行 `makepkg` 产出 `.pkg.tar.zst`
-4. **package-rpm**（在 `fedora:latest` 容器中）：基于 tar.xz 生成 `.spec` 并执行 `rpmbuild` 产出 `.rpm`
-5. **publish-draft-release**：汇总所有构建产物，创建 GitHub Releases 草稿（不公开、非 latest）；当 `package_tarball=false` 时不上传 tar.xz
+1. **前置校验与元数据解析**：校验至少启用了一种打包格式，解析上游 Aseprite 与 Skia（`m124`）版本元数据，并提前检查目标 Tag 不存在已公开（非草稿）Release
+2. **源码编译与简体中文内置**：按缓存命中情况复用或下载预编译 Skia 库并拉取源码；获取官方 `aseprite/strings` 中的 `zh_Hans.ini` 放入 `data/strings/`，并将 `data/pref.xml` 默认语言设为 `zh_Hans`；随后启用 `ccache` 并使用 Clang（libstdc++）+ CMake + Ninja 完成编译，strip 后复制 `data/`、`LICENSE` 和 `aseprite.desktop` 生成 `aseprite-<tag>-linux-x64.tar.xz`
+3. **多格式本地/容器打包**：
+   - `.deb`：在宿主机基于 tar.xz 使用 `dpkg-shlibdeps` 解析运行时依赖并通过 `dpkg-deb` 生成
+   - `.pkg.tar.zst`：通过 `docker run` 在 `archlinux:base-devel` 容器中生成 `PKGBUILD` 并执行 `makepkg`
+   - `.rpm`：通过 `docker run` 在 `fedora:latest` 容器中生成 `.spec` 并执行 `rpmbuild`
+4. **二次校验与草稿发布**：按 `package_tarball` 决定是否包含 tar.xz，再次确认目标 Tag 无已公开 Release，随后直接将本地产物上传至 GitHub Releases 草稿（不公开、非 latest）
 
-> **提示**：Actions 中间产物（Artifacts）仅保留 1 天（`retention-days: 1`），请从 Releases 草稿下载构建产物。
+> **隐私与合规说明**：为遵守 Aseprite EULA，本工作流不产生任何 Actions Artifacts（0 秒公开暴露窗口），请直接前往你仓库的 **Releases** 页面下载草稿（Draft）产物。
 
 ### 发布命名
 
 - Release tag: `aseprite-<aseprite_tag>-linux-x64`
 - Release name: `Aseprite <aseprite_tag> for Linux (x64)`
-- 始终以草稿形式创建，不会自动发布或标记为 latest
+- 始终以草稿（Draft）形式创建并附带中英文 EULA 防误发警示，不会自动发布或标记为 latest；若同名已公开 Release 已存在，工作流将直接中止报错
 
 ## 简体中文支持
 
@@ -228,9 +228,6 @@ pacman -Qip ./aseprite-bin-*.pkg.tar.zst # Arch包信息
 
 ```yaml
 on:
-  push:
-    tags:
-      - "*"
   schedule:
     - cron: "0 0 * * 0" # 每周日0点
   workflow_dispatch:
@@ -242,11 +239,12 @@ on:
 
 - [Aseprite 官方网站](https://www.aseprite.org/)
 - [Aseprite GitHub 仓库](https://github.com/aseprite/aseprite)
+- [Aseprite 官方构建指南 (INSTALL.md)](https://github.com/aseprite/aseprite/blob/main/INSTALL.md)
 - [Skia 图形库](https://github.com/aseprite/skia)
 - [GitHub Actions 文档](https://docs.github.com/en/actions)
 - [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt)
 
 ---
 
-_最后更新: 2026-11-27_
+_最后更新: 2026-12-07_
 _请严格遵守使用限制，尊重软件版权和许可条款_
