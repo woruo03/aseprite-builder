@@ -474,6 +474,16 @@ jobs:
           if [ "${INCLUDE_TARBALL}" = "true" ]; then
             cp "work/tarball/${BUNDLE}.tar.xz" work/final-release/
           fi
+          cat > work/release-body.md <<'EOF'
+          > [!CAUTION]
+          > **请勿点击 “Publish release” 公开发布！/ DO NOT PUBLISH THIS DRAFT RELEASE!**
+          >
+          > 根据 [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt) 第 2(b) 条与第 2(g) 条，编译生成的 Aseprite 二进制文件**仅限个人使用，严禁向第三方公开分发**。
+          >
+          > Per [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt) §§ 2(b) and 2(g), compiled Aseprite binaries are strictly for **personal use only** and must **not** be published or distributed to third parties.
+          >
+          > 请直接在此草稿页面下载所需安装包，并始终保持草稿（Draft）状态。
+          EOF
           ls -lah work/final-release
 
       - name: Re-verify target tag is not already published
@@ -491,23 +501,29 @@ jobs:
           echo "Verified: no published release exists for tag '${RELEASE_TAG}'"
 
       - name: Publish draft release
+        id: publish
         if: ${{ hashFiles('work/final-release/*') != '' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.metadata.outputs.release_tag }}
           name: Aseprite ${{ steps.metadata.outputs.aseprite_tag }} for Linux (x64)
-          body: |
-            > [!CAUTION]
-            > **请勿点击 “Publish release” 公开发布！/ DO NOT PUBLISH THIS DRAFT RELEASE!**
-            >
-            > 根据 [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt) 第 2(b) 条与第 2(g) 条，编译生成的 Aseprite 二进制文件**仅限个人使用，严禁向第三方公开分发**。
-            >
-            > Per [Aseprite EULA](https://github.com/aseprite/aseprite/blob/main/EULA.txt) §§ 2(b) and 2(g), compiled Aseprite binaries are strictly for **personal use only** and must **not** be published or distributed to third parties.
-            >
-            > 请直接在此草稿页面下载所需安装包，并始终保持草稿（Draft）状态。
+          body_path: work/release-body.md
           target_commitish: ${{ github.sha }}
           draft: true
           prerelease: false
           make_latest: false
           overwrite_files: true
           files: work/final-release/*
+
+      - name: Ensure draft release EULA notice
+        if: ${{ steps.publish.outputs.id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.publish.outputs.id }}
+        run: |
+          set -euo pipefail
+          # softprops/action-gh-release skips updating body when reusing an existing draft release
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=true \
+            -F body=@work/release-body.md \
+            --jq '{id, tag_name, draft, body_len: ((.body // "") | length)}'
